@@ -45,11 +45,14 @@ jobs:
           package com.sirmahee.doubtbot;
 
           import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
           import android.app.PendingIntent;
           import android.app.Person;
           import android.app.RemoteInput;
           import android.content.Intent;
           import android.content.SharedPreferences;
+          import android.content.pm.ServiceInfo;
           import android.os.Build;
           import android.os.Bundle;
           import android.os.Parcelable;
@@ -58,6 +61,7 @@ jobs:
           import org.json.JSONArray;
           import org.json.JSONObject;
           import java.io.BufferedReader;
+          import java.io.InputStream;
           import java.io.InputStreamReader;
           import java.io.OutputStream;
           import java.net.HttpURLConnection;
@@ -72,12 +76,18 @@ jobs:
           import java.util.Locale;
           import java.util.Map;
           import java.util.Set;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
           import java.util.regex.Pattern;
 
           public class WhatsAppAutoReplyService extends NotificationListenerService {
+              private static final String CHANNEL_ID = "sirassist_wa_bg_channel";
+              private static final int FOREGROUND_ID = 1001;
+
               private static final Set<String> processedKeys = new HashSet<>();
               private static final Map<String, List<String[]>> chatMemory = new HashMap<>();
               private static final Map<String, String> lastSentReplies = new HashMap<>();
+              private static final ExecutorService executor = Executors.newCachedThreadPool();
 
               private static final Pattern GREETING_PATTERN = Pattern.compile(
                       "^(hi+|hello+|hey+|hlo+|namaste|namaskar|ram\\s*ram|radhe\\s*radhe|jai\\s*shree\\s*krishna|good\\s*(morning|afternoon|evening|night)|प्रणाम|नमस्ते|नमस्कार)[!.,🙏❤️✨\\s]*$",
@@ -102,6 +112,50 @@ jobs:
                       "9. Ending & Feedback: सामान्य शैक्षणिक उत्तरों के अंत में विषय से जुड़ा एक छोटा Feedback या सवाल पूछो (जैसे: समझ आया या एक और Example दूँ? 😊 / अब इसका एक Practice Question करें?)। Greeting और Personal/School Urgent जवाब में यह मत जोड़ो।\n" +
                       "10. Priority Order: Group Ignore > First Greeting > Personal/School Urgent > Academic Support > Notes/Video > Formatting > Friendly Ending.\n" +
                       "11. General Behavior: Sir Mahee की ओर से कोई निर्णय, वादा या व्यक्तिगत पुष्टि मत करो और एक ही जानकारी बार-बार मत दो।";
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  promoteToForeground();
+              }
+
+              @Override
+              public void onListenerConnected() {
+                  super.onListenerConnected();
+                  promoteToForeground();
+              }
+
+              private void promoteToForeground() {
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          NotificationChannel channel = new NotificationChannel(
+                                  CHANNEL_ID,
+                                  "SirAssist WhatsApp Background Service",
+                                  NotificationManager.IMPORTANCE_LOW
+                          );
+                          channel.setShowBadge(false);
+                          NotificationManager nm = getSystemService(NotificationManager.class);
+                          if (nm != null) nm.createNotificationChannel(channel);
+                      }
+
+                      Notification.Builder builder = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                              ? new Notification.Builder(this, CHANNEL_ID)
+                              : new Notification.Builder(this);
+
+                      Notification notif = builder
+                              .setContentTitle("SirAssist WhatsApp AI सक्रिय है")
+                              .setContentText("विद्यार्थियों के सवालों का तुरंत ऑटो-रिप्लाई चालू है")
+                              .setSmallIcon(android.R.drawable.stat_notify_chat)
+                              .setOngoing(true)
+                              .build();
+
+                      if (Build.VERSION.SDK_INT >= 34) {
+                          startForeground(FOREGROUND_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                      } else {
+                          startForeground(FOREGROUND_ID, notif);
+                      }
+                  } catch (Throwable ignored) {}
+              }
 
               @Override
               public void onNotificationPosted(StatusBarNotification sbn) {
@@ -132,7 +186,7 @@ jobs:
                   String message = textCs != null ? textCs.toString().trim() : "";
                   long msgTimestamp = sbn.getPostTime();
 
-                  // Extract latest real message from bundled MessagingStyle notifications (fixes "2 new messages" skip)
+                  // Extract latest real message from bundled MessagingStyle notifications
                   Parcelable[] msgBundles = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
                   if (msgBundles != null && msgBundles.length > 0) {
                       Bundle lastBundle = (Bundle) msgBundles[msgBundles.length - 1];
@@ -152,7 +206,6 @@ jobs:
                               }
                           }
 
-                          // Ignore echo of our own inline reply
                           if ("You".equalsIgnoreCase(msgSender) || "आप".equals(msgSender)) {
                               return;
                           }
@@ -171,7 +224,7 @@ jobs:
 
                   if (chatTitle.isEmpty() || message.isEmpty()) return;
 
-                  // Skip if this message text is our own just-sent reply
+                  // Skip echo of our own just-sent reply
                   synchronized (lastSentReplies) {
                       String prevReply = lastSentReplies.get(chatTitle);
                       if (prevReply != null && prevReply.equals(message)) {
@@ -204,9 +257,10 @@ jobs:
                       processedKeys.add(dedupKey);
                   }
 
-                  Notification.Action replyAction = findReplyAction(notification);
+                  final Notification.Action replyAction = findReplyAction(notification);
                   if (replyAction == null) return;
 
+                  final String notifKey = sbn.getKey();
                   final String finalQuestion = message;
                   final String finalSender = chatTitle;
                   final String model = prefs.getString("model", "gemini-2.5-flash");
@@ -214,7 +268,7 @@ jobs:
                   final String langPref = prefs.getString("langPref", "Hindi + English");
                   final String customRules = prefs.getString("customRules", DEFAULT_RULES);
 
-                  new Thread(() -> {
+                  executor.execute(() -> {
                       try {
                           List<String[]> historyCopy;
                           synchronized (chatMemory) {
@@ -230,11 +284,21 @@ jobs:
                           }
 
                           if (aiAnswer != null && !aiAnswer.isEmpty()) {
+                              if (aiAnswer.startsWith("⚠️ API Error")) {
+                                  saveLog(prefs, finalSender, finalQuestion, aiAnswer);
+                                  return;
+                              }
                               aiAnswer = sanitizeWhatsAppFormatting(aiAnswer);
                               synchronized (lastSentReplies) {
                                   lastSentReplies.put(finalSender, aiAnswer);
                               }
                               sendInlineReply(replyAction, aiAnswer);
+
+                              // Clear handled notification so the next incoming message arrives unbundled with a fresh RemoteInput
+                              try {
+                                  cancelNotification(notifKey);
+                              } catch (Throwable ignored) {}
+
                               synchronized (chatMemory) {
                                   List<String[]> list = chatMemory.getOrDefault(finalSender, new ArrayList<>());
                                   list.add(new String[]{finalQuestion, aiAnswer});
@@ -244,9 +308,9 @@ jobs:
                               saveLog(prefs, finalSender, finalQuestion, aiAnswer);
                           }
                       } catch (Exception e) {
-                          e.printStackTrace();
+                          saveLog(prefs, finalSender, finalQuestion, "⚠️ Error: " + e.getMessage());
                       }
-                  }).start();
+                  });
               }
 
               private String sanitizeWhatsAppFormatting(String text) {
@@ -256,8 +320,15 @@ jobs:
               }
 
               private Notification.Action findReplyAction(Notification notification) {
-                  if (notification.actions == null) return null;
-                  for (Notification.Action action : notification.actions) {
+                  if (notification.actions != null) {
+                      for (Notification.Action action : notification.actions) {
+                          if (action != null && action.getRemoteInputs() != null && action.getRemoteInputs().length > 0) {
+                              return action;
+                          }
+                      }
+                  }
+                  Notification.WearableExtender wearableExtender = new Notification.WearableExtender(notification);
+                  for (Notification.Action action : wearableExtender.getActions()) {
                       if (action != null && action.getRemoteInputs() != null && action.getRemoteInputs().length > 0) {
                           return action;
                       }
@@ -277,17 +348,6 @@ jobs:
               }
 
               private String askGemini(String apiKey, String model, String classLevel, String langPref, String customRules, List<String[]> history, String question) throws Exception {
-                  String endpoint = apiKey.startsWith("AQ.")
-                          ? "https://aiplatform.googleapis.com/v1/publishers/google/models/" + model + ":generateContent?key=" + apiKey
-                          : "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + apiKey;
-                  URL url = new URL(endpoint);
-                  HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                  conn.setRequestMethod("POST");
-                  conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-                  conn.setConnectTimeout(15000);
-                  conn.setReadTimeout(25000);
-                  conn.setDoOutput(true);
-
                   String activeRules = (customRules != null && !customRules.trim().isEmpty()) ? customRules : DEFAULT_RULES;
                   String sysPrompt = "STRICTLY FOLLOW ALL RULES BELOW:\n" + activeRules +
                           "\n\nStudent Context: " + classLevel + " (RBSE/NCERT), Preferred Language: " + langPref + ".";
@@ -304,37 +364,60 @@ jobs:
 
                   JSONObject genConfig = new JSONObject()
                           .put("temperature", 0.35)
-                          .put("maxOutputTokens", 1200);
-                  if (model.contains("2.5")) {
-                      genConfig.put("thinkingConfig", new JSONObject().put("thinkingBudget", 0));
-                  }
+                          .put("maxOutputTokens", 1500);
 
                   JSONObject payload = new JSONObject()
                           .put("systemInstruction", sysInst)
                           .put("contents", contents)
                           .put("generationConfig", genConfig);
 
-                  try (OutputStream os = conn.getOutputStream()) {
-                      os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+                  String[] endpoints = apiKey.startsWith("AQ.")
+                          ? new String[]{
+                              "https://aiplatform.googleapis.com/v1/publishers/google/models/" + model + ":generateContent?key=" + apiKey,
+                              "https://aiplatform.googleapis.com/v1beta1/publishers/google/models/" + model + ":generateContent?key=" + apiKey
+                          }
+                          : new String[]{
+                              "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + apiKey
+                          };
+
+                  String lastErr = "Unknown error";
+                  for (String endpoint : endpoints) {
+                      URL url = new URL(endpoint);
+                      HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                      conn.setRequestMethod("POST");
+                      conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                      conn.setConnectTimeout(15000);
+                      conn.setReadTimeout(25000);
+                      conn.setDoOutput(true);
+
+                      try (OutputStream os = conn.getOutputStream()) {
+                          os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+                      }
+
+                      int code = conn.getResponseCode();
+                      InputStream is = (code == 200) ? conn.getInputStream() : conn.getErrorStream();
+                      StringBuilder sb = new StringBuilder();
+                      if (is != null) {
+                          try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                              String line;
+                              while ((line = br.readLine()) != null) sb.append(line);
+                          }
+                      }
+
+                      if (code == 200) {
+                          JSONObject resJson = new JSONObject(sb.toString());
+                          return resJson.getJSONArray("candidates")
+                                  .getJSONObject(0)
+                                  .getJSONObject("content")
+                                  .getJSONArray("parts")
+                                  .getJSONObject(0)
+                                  .getString("text")
+                                  .trim();
+                      } else {
+                          lastErr = "HTTP " + code + ": " + sb.toString();
+                      }
                   }
-
-                  int code = conn.getResponseCode();
-                  if (code != 200) return null;
-
-                  StringBuilder sb = new StringBuilder();
-                  try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                      String line;
-                      while ((line = br.readLine()) != null) sb.append(line);
-                  }
-
-                  JSONObject resJson = new JSONObject(sb.toString());
-                  return resJson.getJSONArray("candidates")
-                          .getJSONObject(0)
-                          .getJSONObject("content")
-                          .getJSONArray("parts")
-                          .getJSONObject(0)
-                          .getString("text")
-                          .trim();
+                  return "⚠️ API Error (" + lastErr + ")";
               }
 
               private void saveLog(SharedPreferences prefs, String sender, String question, String answer) {
@@ -430,12 +513,16 @@ jobs:
           perms = (
               '<uses-permission android:name="android.permission.INTERNET" />\n'
               '    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n'
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n'
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />\n'
+              '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n'
               '    <application'
           )
           service = (
               '    <service android:name=".WhatsAppAutoReplyService" '
               'android:label="Sir Mahee WhatsApp AI" '
               'android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE" '
+              'android:foregroundServiceType="dataSync" '
               'android:exported="true">\n'
               '            <intent-filter>\n'
               '                <action android:name="android.service.notification.NotificationListenerService" />\n'
